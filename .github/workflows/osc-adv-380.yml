@@ -1,0 +1,233 @@
+# Fork-only probe for issue 380: repeats the spend-ledger concurrency test on Windows and Linux.
+name: OSC adv 380
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git branch, tag, or 40-character commit SHA to test'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  ledger-lock:
+    name: ${{ matrix.part }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        part: [exact, copy]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+      TARGET_REF: ${{ inputs.target_ref }}
+    steps:
+      - name: Long paths
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Provenance
+        run: |
+          set -euo pipefail
+          echo "tested_target_ref=$TARGET_REF"
+          printf 'checked-out SHA: %s\n' "$(git rev-parse HEAD)"
+          python -c "import platform; print(platform.platform())"
+          python -VV
+      - run: python -m pip install -q pytest==9.0.3
+      - name: Write the probe
+        run: |
+          set -euo pipefail
+          OSC_DIR="$RUNNER_TEMP/osc"; mkdir -p "$OSC_DIR"
+          cat > "$OSC_DIR/osc_observer.py" <<'OSC_EOF'
+          """Read-only pytest plugin: writes what one run of the unmodified test produced as one JSON line."""
+          import json, os, re, traceback
+
+          row = {"approvals": None, "refusals": None, "scoped_usd": None, "outcome": None, "raised": [], "error": None}
+
+          def pytest_warning_recorded(warning_message, when, nodeid, location):
+              text = str(warning_message.message)
+              if warning_message.category.__name__ != "PytestUnhandledThreadExceptionWarning":
+                  return
+              frames = re.findall(r'File "([^"]+)", line (\d+), in (\S+)', text)
+              last = ([l for l in text.splitlines() if re.match(r"\w+(Error|Exception|Reached|Unreadable)\b", l)] or ["?"])[-1]
+              where = "%s:%s" % (os.path.basename(frames[-1][0]), frames[-1][1]) if frames else "?"
+              row["raised"].append({"at": where, "exc": re.sub(r"'.*[\\/]([^\\/']+)'", r"'\1'", last)})
+
+          def pytest_runtest_makereport(item, call):
+              if call.when != "call":
+                  return
+              if call.excinfo is None:
+                  row.update(outcome="passed", approvals=10, refusals=30, scoped_usd=1.0)  # exactly what the test asserts
+                  return
+              row["outcome"] = "failed"
+              row["error"] = traceback.format_exception_only(call.excinfo.type, call.excinfo.value)[0].splitlines()[0][:200]
+              for entry in call.excinfo.traceback:
+                  f = entry.frame.f_locals
+                  if "granted" in f and "refused" in f:
+                      row.update(approvals=len(f["granted"]), refusals=len(f["refused"]))
+                      try:
+                          row["scoped_usd"] = f["ledgers"][0].scoped_usd()
+                      except Exception as e:
+                          row["scoped_usd"] = repr(e)[:200]
+
+          def pytest_unconfigure(config):
+              with open(os.environ["OSC_ROWS"], "a", encoding="utf-8") as h:
+                  h.write(json.dumps(row) + "\n")
+          OSC_EOF
+          cat > "$OSC_DIR/osc_exact.py" <<'OSC_EOF'
+          """Run the issue's exact test N times, one process each; survive failures and record every exit code."""
+          import json, os, platform, subprocess, sys
+          n, out = int(sys.argv[1]), sys.argv[2]
+          TEST = "tests/test_spend_ledger_v2.py::test_concurrent_checks_never_authorise_more_than_the_cap"
+          rows_file = out + ".jsonl"
+          env = dict(os.environ, OSC_ROWS=rows_file, PYTHONPATH=os.path.dirname(os.path.abspath(__file__)))
+          table = ["| run | OS | Python | exit | approvals | refusals | scoped_usd | worker raised at |", "|---|---|---|---|---|---|---|---|"]
+          rows = []
+          for i in range(1, n + 1):
+              before = len(open(rows_file).readlines()) if os.path.exists(rows_file) else 0
+              p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "osc_observer", TEST], env=env,
+                                 capture_output=True, text=True, timeout=300)
+              new = open(rows_file).readlines()[before:] if os.path.exists(rows_file) else []
+              r = json.loads(new[0]) if len(new) == 1 else {"approvals": None, "refusals": None, "scoped_usd": None, "raised": [], "error": "no row"}
+              r["exit"] = p.returncode
+              rows.append(r)
+              raised = "; ".join("%s %s" % (x["at"], x["exc"]) for x in r["raised"]) or "none"
+              table.append("| %d | %s | %s | %s | %s | %s | %s | %s |" % (i, platform.platform(), platform.python_version(), r["exit"],
+                           r["approvals"], r["refusals"], r["scoped_usd"], raised))
+              if p.returncode:
+                  print("--- run %d exit %d %s\n%s" % (i, p.returncode, r["error"], p.stdout[-3500:] if sum(1 for x in rows if x["exit"]) <= 2 else ""))
+          counts = {}
+          for r in rows:
+              k = "exit %s: %s/%s, raised %d" % (r["exit"], r["approvals"], r["refusals"], len(r["raised"]))
+              counts[k] = counts.get(k, 0) + 1
+          text = "\n".join(["### exact test, %d runs" % n] + table + [""] + ["- %s: %d run(s)" % kv for kv in sorted(counts.items())]) + "\n"
+          print(text)
+          open(out + ".md", "w", encoding="utf-8").write(text)
+          OSC_EOF
+          cat > "$OSC_DIR/osc_copy.py" <<'OSC_EOF'
+          """Throwaway copy of the test body, N rounds, with the module's os.open/os.unlink observed.
+
+          Answers: does a PermissionError at the open overlap another worker's unlink of the lock? Observation only:
+          every call goes to the real os function and every exception is passed on unchanged.
+          """
+          import collections, json, os, platform, sys, tempfile, threading, time, traceback, types
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd() / "scripts"))
+          import arena.spend_ledger_v2 as mod
+          from arena.spend_ledger import TotalCapReached
+
+          n, out = int(sys.argv[1]), sys.argv[2]
+          status = None
+          if os.name == "nt":
+              import ctypes
+              status = ctypes.WinDLL("ntdll").RtlGetLastNtStatus
+              status.restype = ctypes.c_ulong
+              status()
+          now = time.perf_counter_ns
+          calls = []
+
+          def watch(name, real):
+              def call(*a, **k):
+                  t0 = now()
+                  try:
+                      result = real(*a, **k)
+                  except OSError as e:
+                      t1 = now()
+                      nt = hex(status()) if status else None
+                      calls.append((name, threading.get_ident(), t0, t1, type(e).__name__, e.errno, getattr(e, "winerror", None), nt))
+                      raise
+                  calls.append((name, threading.get_ident(), t0, now(), "ok", None, None, None))
+                  return result
+              return call
+
+          shim = types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+          shim.open, shim.unlink = watch("open", os.open), watch("unlink", os.unlink)
+          mod.os = shim
+
+          outcomes, overlap, raised_at, perm = collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter()
+          other_refusals, bad_accounting, cap_broken, slowest = collections.Counter(), 0, 0, 0.0
+          for i in range(1, n + 1):
+              calls.clear()
+              with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+                  path = Path(d) / "ledger.jsonl"
+                  path.write_bytes(b"")
+                  ledgers = [mod.SpendLedgerV2(path, total_cap_usd=1.0, run_id=f"e1-{j}", cap_scope="e1") for j in range(4)]
+                  granted, refused, died, done = [], [], {}, collections.Counter()
+
+                  def worker(j, ledger):
+                      try:
+                          for _ in range(10):
+                              t = time.monotonic()
+                              try:
+                                  ledger.check(0.1)
+                                  granted.append(1)
+                              except TotalCapReached as e:
+                                  refused.append(1)
+                                  if isinstance(e, mod.LedgerUnreadable):
+                                      other_refusals[str(e).replace(d, "<tmp>")[:160]] += 1
+                              finally:
+                                  global slowest
+                                  slowest = max(slowest, time.monotonic() - t)
+                              done[j] += 1
+                      except Exception as e:
+                          frame = traceback.extract_tb(e.__traceback__)
+                          mine = [f for f in frame if f.filename.endswith("spend_ledger_v2.py")][-1]
+                          died[j] = "%s errno=%s winerror=%s at spend_ledger_v2.py:%d" % (type(e).__name__, getattr(e, "errno", None), getattr(e, "winerror", None), mine.lineno)
+
+                  threads = [threading.Thread(target=worker, args=(j, l)) for j, l in enumerate(ledgers)]
+                  for t in threads: t.start()
+                  for t in threads: t.join()
+                  seen = list(calls)
+                  try:
+                      scoped = ledgers[0].scoped_usd()
+                  except Exception as e:
+                      scoped = type(e).__name__
+                  if isinstance(scoped, float) and scoped > 1.0 + 1e-9 or len(granted) > 10:
+                      cap_broken += 1
+                  missing = 40 - len(granted) - len(refused)
+                  if missing != sum(10 - done[j] for j in died):
+                      bad_accounting += 1
+                  outcomes["%d approvals / %d refusals, %d worker(s) raised, scoped_usd %s" % (len(granted), len(refused), len(died), scoped)] += 1
+                  for x in died.values():
+                      raised_at[x] += 1
+                  unlinks = [c for c in seen if c[0] == "unlink"]
+                  for c in seen:
+                      if c[4] == "PermissionError":
+                          perm["%s errno=%s winerror=%s last_ntstatus=%s" % (c[0], c[5], c[6], c[7])] += 1
+                      if c[0] == "open":
+                          hit = any(u[1] != c[1] and u[2] <= c[3] and u[3] >= c[2] for u in unlinks)
+                          overlap["open -> %s: %s another worker's unlink" % (c[4], "overlaps" if hit else "does not overlap")] += 1
+
+          lines = ["### copy of the test body, %d rounds, %s, Python %s" % (n, platform.platform(), platform.python_version())]
+          def block(title, counter):
+              lines.append("- %s: %s" % (title, "none" if not counter else ""))
+              lines.extend("  - %s: %d" % kv for kv in counter.most_common(25))
+          block("outcomes (rounds)", outcomes)
+          block("workers that raised", raised_at)
+          block("PermissionErrors seen by the module, escaped or not", perm)
+          block("lock opens by result, against unlink calls in flight", overlap)
+          block("refusals that were not cap refusals", other_refusals)
+          lines += ["- rounds whose missing decisions are not exactly those of the raised workers: %d" % bad_accounting,
+                    "- rounds that broke the cap: %d" % cap_broken, "- slowest single check: %.3f s" % slowest]
+          text = "\n".join(lines) + "\n"
+          print(text)
+          open(out + ".md", "w", encoding="utf-8").write(text)
+          OSC_EOF
+      - name: Exact test, 30 runs
+        if: matrix.part == 'exact'
+        run: python "$RUNNER_TEMP/osc/osc_exact.py" 30 "$RUNNER_TEMP/osc/exact"
+      - name: Observed copy, 150 rounds
+        if: matrix.part == 'copy'
+        run: python "$RUNNER_TEMP/osc/osc_copy.py" 150 "$RUNNER_TEMP/osc/copy"
+      - name: Summary
+        if: always()
+        run: cat "$RUNNER_TEMP"/osc/*.md >> "$GITHUB_STEP_SUMMARY"
